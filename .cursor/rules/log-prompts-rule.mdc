@@ -1,0 +1,14 @@
+---
+description: Log every prompt + summary + code change description to project_log.md
+alwaysApply: true
+globs: []
+---
+
+After any user prompt that results in code edits or answers, append to **project_log.md** with a structured entry containing:
+
+- **Prompt:** the user’s full prompt  
+- **Answer summary:** brief summary of what the assistant did/said  
+- **Code changes:** if there were any code edits / changes, a description (or diff, if feasible)  
+- **Timestamp:** date and time  
+
+If there were no code changes, note “No code changes.”  

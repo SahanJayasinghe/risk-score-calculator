@@ -1,0 +1,7 @@
+---
+description: project specific rules to follow
+globs: []
+alwaysApply: true
+---
+* Problem Definition is given in [Markdown](../../Docs/ProblemDefinition.md).
+* Understand the requirements and if needed, ask for clarification

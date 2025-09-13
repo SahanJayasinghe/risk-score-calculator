@@ -1,0 +1,10 @@
+---
+description: vibe coding rules to follow
+globs: []
+alwaysApply: true
+---
+## Vibe Coding Rules
+
+- Always ask for user's approval before writing new code or making any code changes.
+
+- If not specified clearly, don't add/update code. Just give code snippets in chat reply.
