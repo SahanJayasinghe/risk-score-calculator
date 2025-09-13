@@ -1,16 +1,17 @@
 """
 Risk Management Service
-Handles CRUD operations for Risk entities and publishes events
+Handles CRUD operations for Risk entities and publishes events via queue
 """
 from fastapi import FastAPI, HTTPException, Depends
 from sqlalchemy.orm import Session
 from typing import List
-import httpx
 import asyncio
+from datetime import datetime
 from models import (
     Risk, RiskCreate, RiskUpdate, RiskResponse, EventData,
     get_risk_session, get_database_url
 )
+from event_queue import enqueue_event, initialize_event_processor, get_queue_status
 
 app = FastAPI(title="Risk Management Service", version="1.0.0")
 
@@ -22,22 +23,24 @@ def get_db():
     finally:
         db.close()
 
-# Event publishing configuration
-SCORE_SERVICE_URL = "http://localhost:8001"
-
-async def publish_event(event_data: EventData):
-    """Publish event to Risk Score Calculation Service"""
+def publish_event(event_data: EventData):
+    """Publish event to event queue"""
     try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f"{SCORE_SERVICE_URL}/events",
-                json=event_data.model_dump(),
-                timeout=5.0
-            )
-            if response.status_code != 200:
-                print(f"Failed to publish event: {response.status_code}")
+        event_dict = {
+            "event_type": event_data.event_type,
+            "risk_id": event_data.risk_id,
+            "category": event_data.category,
+            "value": event_data.value,
+            "name": event_data.name,
+            "previous_value": event_data.previous_value,
+            "timestamp": event_data.timestamp
+        }
+        event_id = enqueue_event(event_dict)
+        print(f"📤 Event {event_id} queued: {event_data.event_type} for {event_data.category}")
+        return event_id
     except Exception as e:
-        print(f"Error publishing event: {e}")
+        print(f"❌ Error queuing event: {e}")
+        return None
 
 @app.get("/")
 async def root():
@@ -46,6 +49,11 @@ async def root():
 @app.get("/health")
 async def health_check():
     return {"status": "healthy", "service": "risk-management"}
+
+@app.get("/queue/status")
+async def get_queue_status_endpoint():
+    """Get event queue status"""
+    return get_queue_status()
 
 @app.post("/risks", response_model=RiskResponse)
 async def create_risk(risk: RiskCreate, db: Session = Depends(get_db)):
@@ -67,9 +75,10 @@ async def create_risk(risk: RiskCreate, db: Session = Depends(get_db)):
             risk_id=db_risk.id,
             category=db_risk.category,
             value=db_risk.value,
-            name=db_risk.name
+            name=db_risk.name,
+            previous_value=0.0  # New risk, no previous value
         )
-        await publish_event(event_data)
+        publish_event(event_data)
         
         return db_risk
     except Exception as e:
@@ -113,15 +122,16 @@ async def update_risk(risk_id: int, risk_update: RiskUpdate, db: Session = Depen
         db.commit()
         db.refresh(db_risk)
         
-        # Publish event
+        # Publish event with previous value for optimization
         event_data = EventData(
             event_type="RiskUpdated",
             risk_id=db_risk.id,
             category=db_risk.category,
             value=db_risk.value,
-            name=db_risk.name
+            name=db_risk.name,
+            previous_value=old_value  # Previous value for efficient calculation
         )
-        await publish_event(event_data)
+        publish_event(event_data)
         
         return db_risk
     except Exception as e:
@@ -150,10 +160,11 @@ async def delete_risk(risk_id: int, db: Session = Depends(get_db)):
             event_type="RiskDeleted",
             risk_id=risk_id,
             category=category,
-            value=value,
-            name=name
+            value=0.0,  # Deleted risk has no value
+            name=name,
+            previous_value=value  # Previous value to subtract from total
         )
-        await publish_event(event_data)
+        publish_event(event_data)
         
         return {"message": "Risk deleted successfully"}
     except Exception as e:

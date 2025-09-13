@@ -1,16 +1,16 @@
 """
 Risk Score Calculation Service
-Consumes events from Risk Management Service and calculates risk scores by category
+Consumes events from event queue and calculates risk scores by category
 """
 from fastapi import FastAPI, HTTPException, Depends
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from typing import List
-import httpx
 from models import (
     Risk, RiskScore, RiskScoreResponse, EventData,
     get_score_session, get_risk_session
 )
+from event_queue import initialize_event_processor, stop_event_processor
 
 app = FastAPI(title="Risk Score Calculation Service", version="1.0.0")
 
@@ -30,8 +30,8 @@ def get_risk_db():
     finally:
         db.close()
 
-async def recalculate_category_score(category: str):
-    """Recalculate risk score for a specific category"""
+def recalculate_category_score(category: str):
+    """Recalculate risk score for a specific category (legacy method - inefficient)"""
     try:
         # Get risk database session
         risk_db = next(get_risk_db())
@@ -53,13 +53,73 @@ async def recalculate_category_score(category: str):
             score_db.add(risk_score)
         
         score_db.commit()
-        print(f"Updated risk score for category '{category}': {total_value}")
+        print(f"📊 Updated risk score for category '{category}': {total_value}")
         
     except Exception as e:
-        print(f"Error recalculating score for category {category}: {e}")
+        print(f"❌ Error recalculating score for category {category}: {e}")
+        raise e
     finally:
         risk_db.close()
         score_db.close()
+
+def update_category_score_optimized(category: str, new_value: float, previous_value: float, event_type: str):
+    """Optimized risk score update using delta calculation"""
+    try:
+        score_db = next(get_db())
+        risk_score = score_db.query(RiskScore).filter(RiskScore.category == category).first()
+        
+        if event_type == "RiskCreated":
+            # Add new value to existing score
+            if risk_score:
+                risk_score.total_value += new_value
+            else:
+                risk_score = RiskScore(category=category, total_value=new_value)
+                score_db.add(risk_score)
+                
+        elif event_type == "RiskUpdated":
+            # Update: subtract previous, add new
+            if risk_score:
+                risk_score.total_value = risk_score.total_value - previous_value + new_value
+            else:
+                # If no existing score, create with new value
+                risk_score = RiskScore(category=category, total_value=new_value)
+                score_db.add(risk_score)
+                
+        elif event_type == "RiskDeleted":
+            # Delete: subtract previous value
+            if risk_score:
+                risk_score.total_value -= previous_value
+                # Ensure score doesn't go negative
+                if risk_score.total_value < 0:
+                    risk_score.total_value = 0
+            # If no existing score, deletion has no effect
+        
+        score_db.commit()
+        print(f"⚡ Optimized update for '{category}': {event_type} (prev: {previous_value}, new: {new_value}) = {risk_score.total_value}")
+        
+    except Exception as e:
+        print(f"❌ Error in optimized score update: {e}")
+        raise e
+    finally:
+        score_db.close()
+
+def process_event(event):
+    """Process a single event from the queue using optimized calculation"""
+    try:
+        print(f"🔄 Processing event: {event.event_type} for risk {event.risk_id} in category {event.category}")
+        
+        # Use optimized calculation instead of full recalculation
+        update_category_score_optimized(
+            category=event.category,
+            new_value=event.value,
+            previous_value=event.previous_value,
+            event_type=event.event_type
+        )
+        
+        print(f"✅ Event {event.id} processed successfully")
+    except Exception as e:
+        print(f"❌ Error processing event {event.id}: {e}")
+        raise e
 
 @app.get("/")
 async def root():
@@ -69,27 +129,9 @@ async def root():
 async def health_check():
     return {"status": "healthy", "service": "risk-score-calculation"}
 
-@app.post("/events")
-async def handle_risk_event(event: EventData, db: Session = Depends(get_db)):
-    """Handle risk events from Risk Management Service"""
-    try:
-        print(f"Received event: {event.event_type} for risk {event.risk_id} in category {event.category}")
-        
-        # Recalculate score for the affected category
-        await recalculate_category_score(event.category)
-        
-        # If category changed, also recalculate old category
-        if event.event_type == "RiskUpdated":
-            # Note: In a real implementation, we'd need to track the old category
-            # For simplicity, we'll recalculate all categories
-            await recalculate_all_scores()
-        
-        return {"message": "Event processed successfully"}
-    except Exception as e:
-        print(f"Error processing event: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+# Remove the old HTTP event endpoint since we're using the queue now
 
-async def recalculate_all_scores():
+def recalculate_all_scores():
     """Recalculate all risk scores"""
     try:
         # Get all unique categories from risks
@@ -97,7 +139,7 @@ async def recalculate_all_scores():
         categories = risk_db.query(Risk.category).distinct().all()
         
         for (category,) in categories:
-            await recalculate_category_score(category)
+            recalculate_category_score(category)
             
     except Exception as e:
         print(f"Error recalculating all scores: {e}")
@@ -126,7 +168,7 @@ async def get_score_by_category(category: str, db: Session = Depends(get_db)):
 async def trigger_recalculation(db: Session = Depends(get_db)):
     """Manually trigger recalculation of all scores"""
     try:
-        await recalculate_all_scores()
+        recalculate_all_scores()
         return {"message": "Recalculation completed"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -134,4 +176,12 @@ async def trigger_recalculation(db: Session = Depends(get_db)):
 if __name__ == "__main__":
     import uvicorn
     print("Starting Risk Score Calculation Service on http://localhost:8001")
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    
+    # Initialize event processor
+    initialize_event_processor(process_event)
+    
+    try:
+        uvicorn.run(app, host="0.0.0.0", port=8001)
+    finally:
+        # Clean up event processor on shutdown
+        stop_event_processor()

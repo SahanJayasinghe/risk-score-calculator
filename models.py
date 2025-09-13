@@ -61,6 +61,7 @@ class EventData(BaseModel):
     category: str
     value: float
     name: str
+    previous_value: float = 0.0  # For updates and deletes
     timestamp: str = datetime.utcnow().isoformat()
 
 # Database setup
