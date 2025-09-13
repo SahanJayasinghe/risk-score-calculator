@@ -134,6 +134,7 @@ dmypy.json
 *.sqlite3
 risks.db
 scores.db
+data/
 
 # IDE files
 .vscode/
